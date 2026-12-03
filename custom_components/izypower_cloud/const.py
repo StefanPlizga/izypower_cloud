@@ -46,3 +46,6 @@ APP_PLATFORM_HEADER = "izy"
 
 ENTITY_ID_PREFIX = "izypower_cloud"
 DISPLAY_NAME_PREFIX = "Isypower Cloud"
+
+# Set to True to allow devices to be removed directly from Home Assistant.
+ALLOW_REMOVE_DEVICES = False

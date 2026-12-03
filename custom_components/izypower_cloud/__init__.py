@@ -7,14 +7,103 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, DEFAULT_SCAN_INTERVAL, STATION_INFO_URL_TEMPLATE, BATTERY_LINKS_URL_TEMPLATE, METER_DATA_URL_TEMPLATE, EVSE_DATA_URL_TEMPLATE
+from .const import ALLOW_REMOVE_DEVICES, DOMAIN, ENTITY_ID_PREFIX, DEFAULT_SCAN_INTERVAL, STATION_INFO_URL_TEMPLATE, BATTERY_LINKS_URL_TEMPLATE, METER_DATA_URL_TEMPLATE, EVSE_DATA_URL_TEMPLATE
 from .client import IzyClient, ServerUnavailableError
 from .statistics import async_insert_hourly_statistics_from_report
 
 _LOGGER = logging.getLogger(__name__)
 #_LOGGER.disabled = True
+
+
+def _normalize_serial(serial: object) -> str:
+    """Normalize a serial number for registry matching."""
+    return str(serial).strip().casefold() if serial is not None else ""
+
+
+def _device_id_from_identifier(identifier: tuple[str, str]) -> str | None:
+    """Extract a device ID from an integration device identifier."""
+    if not isinstance(identifier, tuple) or len(identifier) != 2:
+        return None
+    domain, value = identifier
+    prefix = f"{ENTITY_ID_PREFIX}_device_"
+    if domain == DOMAIN and value.startswith(prefix):
+        return value[len(prefix):]
+    return None
+
+
+def _coerce_device_id(value: str) -> int | str:
+    """Preserve integer API device IDs while accepting string identifiers."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def reconcile_device_records(hass: HomeAssistant, entry_id: str, device_page_data: dict) -> None:
+    """Keep one Home Assistant device when an API device ID is replaced.
+
+    Matching order:
+    1. Existing device ID
+    2. Existing serial number
+    3. Leave the record unmatched so Home Assistant can create a new device
+    """
+    records = device_page_data.get("data", {}).get("records", [])
+    if not records:
+        return
+
+    registry = dr.async_get(hass)
+
+    for record in records:
+        serial = record.get("sn") or record.get("serialNumber")
+        device_id = record.get("deviceId")
+        if serial is None or device_id is None:
+            continue
+
+        serial_key = _normalize_serial(serial)
+        current_identifier = f"{ENTITY_ID_PREFIX}_device_{device_id}"
+        exact = registry.async_get_device({(DOMAIN, current_identifier)})
+
+        if exact is not None:
+            exact_serial = _normalize_serial(exact.serial_number)
+            if not exact_serial or exact_serial == serial_key:
+                if exact_serial != serial_key:
+                    registry.async_update_device(exact.id, serial_number=str(serial))
+                continue
+
+        serial_matches = []
+        for device in registry.devices.values():
+            if entry_id not in device.config_entries:
+                continue
+            if _normalize_serial(device.serial_number) != serial_key:
+                continue
+            serial_matches.append(device)
+
+        if len(serial_matches) != 1:
+            continue
+
+        device = serial_matches[0]
+        canonical_id = None
+        identifiers = set(device.identifiers)
+        for identifier in identifiers:
+            candidate = _device_id_from_identifier(identifier)
+            if candidate is not None:
+                canonical_id = candidate
+                break
+
+        identifiers.add((DOMAIN, current_identifier))
+        registry.async_update_device(device.id, new_identifiers=identifiers, serial_number=str(serial))
+
+        if canonical_id is not None:
+            record["deviceId"] = _coerce_device_id(canonical_id)
+            _LOGGER.info(
+                "Reassociated cloud device serial %s from device ID %s to existing device ID %s",
+                serial,
+                device_id,
+                canonical_id,
+            )
 
 
 class LiveModeManager:
@@ -465,6 +554,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     # Fetch device page data for device online state
                     try:
                         device_page_data = await client.async_get_device_page(component_id=station_id, device_type="all", page=1, limit=100)
+                        reconcile_device_records(hass, entry.entry_id, device_page_data)
                         stations_devices[station_id] = device_page_data
                         _LOGGER.debug("Device page data for station %s: %s", station_id, device_page_data)
                         
@@ -731,6 +821,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload the config entry when options change."""
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+if ALLOW_REMOVE_DEVICES:
+    async def async_remove_config_entry_device(
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        device_entry,
+    ) -> bool:
+        """Allow any device associated with this config entry to be removed."""
+        _LOGGER.info(
+            "Allowing removal of IzyPower Cloud device %s",
+            device_entry.name,
+        )
+        return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
